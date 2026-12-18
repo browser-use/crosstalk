@@ -135,16 +135,19 @@ func (f *fakeAppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			note(p.ThreadID, "turn/started", "turn", map[string]any{"id": id, "status": "inProgress"})
 			note(p.ThreadID, "item/completed", "item", map[string]any{"id": "u", "type": "userMessage", "content": p.Input})
 			note("another-thread", "item/completed", "item", map[string]any{"id": "a", "type": "agentMessage", "text": "elsewhere"})
-			if f.spawn {
-				spawn := func(thread, status string) map[string]any {
-					return map[string]any{"id": "s", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": status,
-						"senderThreadId": p.ThreadID, "receiverThreadIds": []string{thread}, "prompt": "Do the task\nin full"}
-				}
-				note(p.ThreadID, "item/started", "item", spawn("", "inProgress"))
-				note(p.ThreadID, "item/completed", "item", spawn("worker-"+id, "completed"))
-				note("another-thread", "item/completed", "item", spawn("not-ours-"+id, "completed"))
-			}
 			end := func() {
+				if f.spawn { // after the answer to turn/start, as Codex spawns only once the model has run
+					spawn := func(thread, status string) map[string]any {
+						return map[string]any{"id": "s", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": status,
+							"senderThreadId": p.ThreadID, "receiverThreadIds": []string{thread}, "prompt": "Do the task\nin full"}
+					}
+					note(p.ThreadID, "item/started", "item", spawn("", "inProgress"))
+					note(p.ThreadID, "item/completed", "item", spawn("worker-"+id, "completed"))
+					note("another-thread", "item/completed", "item", spawn("not-ours-"+id, "completed"))
+					// a person's turn on the same thread, which crosstalk did not start
+					send(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": p.ThreadID,
+						"turnId": "person-" + id, "item": spawn("person-worker-"+id, "completed")}})
+				}
 				status, kind := f.onTurn(p.Input[0].Text)
 				turn := map[string]any{"id": id, "status": status}
 				if kind != "" {
@@ -704,7 +707,7 @@ func TestCodexNamesWorkers(t *testing.T) {
 	}
 	srv := httptest.NewServer(broker.New(st, nil).Handler())
 	defer srv.Close()
-	app := &fakeAppServer{t: t, threads: map[string]bool{}, spawn: true}
+	app := &fakeAppServer{t: t, threads: map[string]bool{}, spawn: true, async: true}
 	app.onTurn = func(prompt string) (string, string) {
 		var m store.Message
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(prompt, codexPrompt)), &m); err != nil {
@@ -728,7 +731,8 @@ func TestCodexNamesWorkers(t *testing.T) {
 		stop()
 		<-ended
 	}()
-	want := map[string]string{"thread-1": "crosstalk", "worker-turn-1": "keychain-fix", "worker-turn-2": "boss: Look again"}
+	want := map[string]string{"thread-1": "crosstalk", "worker-turn-1": "keychain-fix", "worker-turn-2": "boss: Look again",
+		"person-worker-turn-1": "Do the task", "person-worker-turn-2": "Do the task"}
 	for {
 		app.mu.Lock()
 		got := maps.Clone(app.names)

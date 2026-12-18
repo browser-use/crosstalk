@@ -340,14 +340,13 @@ func (s *codexSession) turn(ctx context.Context, m store.Message) error {
 	var started struct {
 		Turn codexTurn `json:"turn"`
 	}
-	s.conn.label(workerName(m))
-	defer s.conn.label("")
 	if err := s.handoffMessage(ctx, codexPrompt, m, func(text string) error {
-		return s.conn.call(ctx, "turn/start", map[string]any{"threadId": s.thread, "clientUserMessageId": m.ID,
-			"input": []any{map[string]string{"type": "text", "text": text}}}, &started)
+		return s.conn.callFor(ctx, "turn/start", map[string]any{"threadId": s.thread, "clientUserMessageId": m.ID,
+			"input": []any{map[string]string{"type": "text", "text": text}}}, &started, workerName(m))
 	}); err != nil {
 		return err
 	}
+	defer s.conn.unlabel(started.Turn.ID)
 	done, err := s.waitTurn(ctx, m.ID, started.Turn.ID)
 	if err != nil {
 		return err
@@ -727,14 +726,15 @@ type rpcConn struct {
 	recorder *recorder // nil: no transcript
 	closed   chan struct{}
 
-	mu      sync.Mutex
-	nextID  int64
-	pending map[int64]chan rpcMessage
-	thread  string
-	active  bool
-	turns   map[string]codexTurn // ended turns of thread, until waitTurn collects them
-	request string               // what the running turn is for, the name its spawned workers get
-	changed chan struct{}        // closed and replaced when active or turns change
+	mu       sync.Mutex
+	nextID   int64
+	pending  map[int64]chan rpcMessage
+	thread   string
+	active   bool
+	turns    map[string]codexTurn // ended turns of thread, until waitTurn collects them
+	requests map[string]string    // what each of crosstalk's running turns of thread is for, the name its workers get
+	labels   map[int64]string     // the turn/start calls waiting for their answer, by call id: what the turn is for
+	changed  chan struct{}        // closed and replaced when active or turns change
 }
 
 type rpcMessage struct {
@@ -760,7 +760,7 @@ func dialRPC(ctx context.Context, socket string, recorder *recorder) (*rpcConn, 
 	}
 	ws.SetReadLimit(-1)
 	c := &rpcConn{ws: ws, recorder: recorder, closed: make(chan struct{}), pending: map[int64]chan rpcMessage{},
-		turns: map[string]codexTurn{}, changed: make(chan struct{})}
+		turns: map[string]codexTurn{}, requests: map[string]string{}, labels: map[int64]string{}, changed: make(chan struct{})}
 	go c.read()
 	return c, nil
 }
@@ -811,6 +811,7 @@ func (c *rpcConn) read() {
 			c.mu.Lock()
 			ch := c.pending[id]
 			delete(c.pending, id)
+			c.labelTurn(id, m.Result)
 			c.mu.Unlock()
 			if ch != nil {
 				ch <- m
@@ -826,6 +827,7 @@ func (c *rpcConn) notification(m rpcMessage) {
 	}
 	var p struct {
 		ThreadID string       `json:"threadId"`
+		TurnID   string       `json:"turnId"`
 		Status   threadStatus `json:"status"`
 		Turn     codexTurn    `json:"turn"`
 		Item     spawnItem    `json:"item"`
@@ -843,11 +845,10 @@ func (c *rpcConn) notification(m rpcMessage) {
 	}
 	switch m.Method {
 	case "item/completed":
-		c.nameWorkers(p.Item)
+		c.nameWorkers(p.TurnID, p.Item)
 		return
 	case "turn/completed":
 		c.turns[p.Turn.ID] = p.Turn
-		c.request = "" // a turn after it, such as a person's, is not for that request
 	case "thread/status/changed":
 		c.active = p.Status.Type == "active"
 	default:
@@ -874,11 +875,11 @@ type spawnItem struct {
 // nameWorkers names each thread the followed thread spawned after what the running turn is for, so the worker can be
 // told apart from the others in Codex's thread list and in this log. A spawn in a turn crosstalk did not start (a
 // person's, say) is named after its prompt's first line. c.mu is held, so the names are set from another goroutine.
-func (c *rpcConn) nameWorkers(item spawnItem) {
+func (c *rpcConn) nameWorkers(turn string, item spawnItem) {
 	if item.Type != "collabAgentToolCall" || item.Tool != "spawnAgent" || item.Status != "completed" {
 		return
 	}
-	name := c.request
+	name := c.requests[turn]
 	if name == "" {
 		name = shortName(item.Prompt)
 	}
@@ -898,11 +899,29 @@ func (c *rpcConn) nameWorkers(item spawnItem) {
 	}
 }
 
-// label sets what the running turn is for; empty when crosstalk runs no turn.
-func (c *rpcConn) label(request string) {
+// labelTurn notes what the turn started by call id is for, from the call's result. It runs as the answer is read, so
+// before any notification of the turn; c.mu is held.
+func (c *rpcConn) labelTurn(id int64, result json.RawMessage) {
+	request, ok := c.labels[id]
+	if !ok {
+		return
+	}
+	delete(c.labels, id)
+	var started struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(result, &started) == nil && started.Turn.ID != "" {
+		c.requests[started.Turn.ID] = request
+	}
+}
+
+// unlabel forgets what crosstalk's turn was for, once it has ended.
+func (c *rpcConn) unlabel(turn string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.request = request
+	delete(c.requests, turn)
 }
 
 // requestLine is the request id a sender may end its message with, as codexPrompt describes.
@@ -986,15 +1005,24 @@ func (c *rpcConn) write(ctx context.Context, v any) error {
 }
 
 func (c *rpcConn) call(ctx context.Context, method string, params, out any) error {
+	return c.callFor(ctx, method, params, out, "")
+}
+
+// callFor is call for a turn/start whose turn is for request, the name its workers get (see nameWorkers).
+func (c *rpcConn) callFor(ctx context.Context, method string, params, out any, request string) error {
 	ch := make(chan rpcMessage, 1)
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	c.pending[id] = ch
+	if request != "" {
+		c.labels[id] = request
+	}
 	c.mu.Unlock()
 	forget := func() { // a late answer is then dropped
 		c.mu.Lock()
 		delete(c.pending, id)
+		delete(c.labels, id)
 		c.mu.Unlock()
 	}
 	if err := c.write(ctx, map[string]any{"id": id, "method": method, "params": params}); err != nil {
