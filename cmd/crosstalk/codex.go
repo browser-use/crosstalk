@@ -847,6 +847,7 @@ func (c *rpcConn) notification(m rpcMessage) {
 		return
 	case "turn/completed":
 		c.turns[p.Turn.ID] = p.Turn
+		c.request = "" // a turn after it, such as a person's, is not for that request
 	case "thread/status/changed":
 		c.active = p.Status.Type == "active"
 	default:
