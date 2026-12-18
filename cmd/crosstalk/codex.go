@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -339,6 +340,8 @@ func (s *codexSession) turn(ctx context.Context, m store.Message) error {
 	var started struct {
 		Turn codexTurn `json:"turn"`
 	}
+	s.conn.label(workerName(m))
+	defer s.conn.label("")
 	if err := s.handoffMessage(ctx, codexPrompt, m, func(text string) error {
 		return s.conn.call(ctx, "turn/start", map[string]any{"threadId": s.thread, "clientUserMessageId": m.ID,
 			"input": []any{map[string]string{"type": "text", "text": text}}}, &started)
@@ -730,6 +733,7 @@ type rpcConn struct {
 	thread  string
 	active  bool
 	turns   map[string]codexTurn // ended turns of thread, until waitTurn collects them
+	request string               // what the running turn is for, the name its spawned workers get
 	changed chan struct{}        // closed and replaced when active or turns change
 }
 
@@ -817,13 +821,14 @@ func (c *rpcConn) read() {
 
 func (c *rpcConn) notification(m rpcMessage) {
 	record := c.recorder != nil && recorded[m.Method]
-	if !record && m.Method != "thread/status/changed" && m.Method != "turn/completed" {
+	if !record && m.Method != "thread/status/changed" && m.Method != "turn/completed" && m.Method != "item/completed" {
 		return
 	}
 	var p struct {
 		ThreadID string       `json:"threadId"`
 		Status   threadStatus `json:"status"`
 		Turn     codexTurn    `json:"turn"`
+		Item     spawnItem    `json:"item"`
 	}
 	if json.Unmarshal(m.Params, &p) != nil {
 		return
@@ -837,6 +842,9 @@ func (c *rpcConn) notification(m rpcMessage) {
 		c.recorder.notification(m.Method, m.Params)
 	}
 	switch m.Method {
+	case "item/completed":
+		c.nameWorkers(p.Item)
+		return
 	case "turn/completed":
 		c.turns[p.Turn.ID] = p.Turn
 	case "thread/status/changed":
@@ -851,6 +859,71 @@ func (c *rpcConn) notification(m rpcMessage) {
 func (c *rpcConn) wake() {
 	close(c.changed)
 	c.changed = make(chan struct{})
+}
+
+// spawnItem is what naming a worker needs of a thread item: Codex's spawn_agent call, which starts the worker's thread.
+type spawnItem struct {
+	Type      string   `json:"type"`
+	Tool      string   `json:"tool"`
+	Status    string   `json:"status"`
+	Receivers []string `json:"receiverThreadIds"`
+	Prompt    string   `json:"prompt"`
+}
+
+// nameWorkers names each thread the followed thread spawned after what the running turn is for, so the worker can be
+// told apart from the others in Codex's thread list and in this log. A spawn in a turn crosstalk did not start (a
+// person's, say) is named after its prompt's first line. c.mu is held, so the names are set from another goroutine.
+func (c *rpcConn) nameWorkers(item spawnItem) {
+	if item.Type != "collabAgentToolCall" || item.Tool != "spawnAgent" || item.Status != "completed" {
+		return
+	}
+	name := c.request
+	if name == "" {
+		name = shortName(item.Prompt)
+	}
+	if name == "" {
+		return
+	}
+	for _, thread := range item.Receivers {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := c.call(ctx, "thread/name/set", map[string]any{"threadId": thread, "name": name}, nil); err != nil {
+				slog.Warn("codex: naming a worker thread", "thread", thread, "name", name, "err", err)
+				return
+			}
+			slog.Info("codex: named a worker thread", "thread", thread, "name", name)
+		}()
+	}
+}
+
+// label sets what the running turn is for; empty when crosstalk runs no turn.
+func (c *rpcConn) label(request string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.request = request
+}
+
+// requestLine is the request id a sender may end its message with, as codexPrompt describes.
+var requestLine = regexp.MustCompile(`\(Request ([^\s()]+)`)
+
+// workerName is what the workers of a turn for m are named: the request id in its last "(Request <id>" line, such as
+// keychain-fix, else its sender and its first line.
+func workerName(m store.Message) string {
+	if all := requestLine.FindAllStringSubmatch(m.Body, -1); len(all) > 0 {
+		return shortName(all[len(all)-1][1])
+	}
+	return shortName(m.From + ": " + shortName(m.Body))
+}
+
+// shortName is the first line of text, trimmed to at most 60 characters.
+func shortName(text string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	line = strings.TrimSpace(line)
+	if r := []rune(line); len(r) > 60 {
+		line = strings.TrimSpace(string(r[:59])) + "…"
+	}
+	return line
 }
 
 func (c *rpcConn) follow(thread string) {

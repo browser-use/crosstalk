@@ -40,6 +40,8 @@ type fakeAppServer struct {
 	onSteer func(prompt string)
 	running string
 	steers  []string
+	spawn   bool              // each turn spawns a worker thread, worker-<turn id>
+	names   map[string]string // thread/name/set: each thread's name
 }
 
 func (f *fakeAppServer) serve(socket string) {
@@ -71,6 +73,7 @@ func (f *fakeAppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var m rpcMessage
 		_ = json.Unmarshal(data, &m)
 		var p struct {
+			Name           string `json:"name"`
 			ThreadID       string `json:"threadId"`
 			ExpectedTurnID string `json:"expectedTurnId"`
 			Input          []struct {
@@ -91,7 +94,15 @@ func (f *fakeAppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply(map[string]any{"thread": map[string]any{"id": id, "status": map[string]string{"type": "idle"}}})
 		}
 		switch m.Method {
-		case "initialize", "thread/name/set":
+		case "initialize":
+			reply(map[string]any{})
+		case "thread/name/set":
+			f.mu.Lock()
+			if f.names == nil {
+				f.names = map[string]string{}
+			}
+			f.names[p.ThreadID] = p.Name
+			f.mu.Unlock()
 			reply(map[string]any{})
 		case "thread/start":
 			f.mu.Lock()
@@ -124,6 +135,15 @@ func (f *fakeAppServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			note(p.ThreadID, "turn/started", "turn", map[string]any{"id": id, "status": "inProgress"})
 			note(p.ThreadID, "item/completed", "item", map[string]any{"id": "u", "type": "userMessage", "content": p.Input})
 			note("another-thread", "item/completed", "item", map[string]any{"id": "a", "type": "agentMessage", "text": "elsewhere"})
+			if f.spawn {
+				spawn := func(thread, status string) map[string]any {
+					return map[string]any{"id": "s", "type": "collabAgentToolCall", "tool": "spawnAgent", "status": status,
+						"senderThreadId": p.ThreadID, "receiverThreadIds": []string{thread}, "prompt": "Do the task\nin full"}
+				}
+				note(p.ThreadID, "item/started", "item", spawn("", "inProgress"))
+				note(p.ThreadID, "item/completed", "item", spawn("worker-"+id, "completed"))
+				note("another-thread", "item/completed", "item", spawn("not-ours-"+id, "completed"))
+			}
 			end := func() {
 				status, kind := f.onTurn(p.Input[0].Text)
 				turn := map[string]any{"id": id, "status": status}
@@ -652,6 +672,87 @@ func TestStartsTurn(t *testing.T) {
 	} {
 		if got := startsTurn(c.senders, c.from); got != c.want {
 			t.Errorf("startsTurn(%v, %q) = %t, want %t", c.senders, c.from, got, c.want)
+		}
+	}
+}
+
+// Each worker thread Codex spawns for a message is named after the request it runs, so the workers can be told apart.
+func TestCodexNamesWorkers(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	st, err := store.Open(filepath.Join(dir, "ct.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tokens := map[string]string{}
+	for _, id := range []string{"boss", "worker"} {
+		if tokens[id], err = st.AddAgent(ctx, id, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, body := range []string{"Fix the keychain.\n\n(Request keychain-fix from Front desk. Answer with agent_send to front-desk, reply_to this message.)",
+		"Look again\nat the latency"} {
+		if _, err := st.Send(ctx, store.SendRequest{Sender: "boss", Recipients: []string{"worker"}, Body: body, IdempotencyKey: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := httptest.NewServer(broker.New(st, nil).Handler())
+	defer srv.Close()
+	app := &fakeAppServer{t: t, threads: map[string]bool{}, spawn: true}
+	app.onTurn = func(prompt string) (string, string) {
+		var m store.Message
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(prompt, codexPrompt)), &m); err != nil {
+			t.Error(err)
+		}
+		if _, err := st.Ack(ctx, "worker", []string{m.ID}); err != nil {
+			t.Error(err)
+		}
+		return "completed", ""
+	}
+	socket := filepath.Join(dir, "s")
+	app.serve(socket)
+	t.Setenv("CROSSTALK_URL", srv.URL)
+	t.Setenv("CROSSTALK_TOKEN", tokens["worker"])
+	runCtx, stop := context.WithCancel(ctx)
+	ended := make(chan error, 1)
+	go func() {
+		ended <- codex(runCtx, []string{"-socket", socket, "-thread-file", filepath.Join(dir, "thread")})
+	}()
+	defer func() {
+		stop()
+		<-ended
+	}()
+	want := map[string]string{"thread-1": "crosstalk", "worker-turn-1": "keychain-fix", "worker-turn-2": "boss: Look again"}
+	for {
+		app.mu.Lock()
+		got := maps.Clone(app.names)
+		app.mu.Unlock()
+		if maps.Equal(got, want) {
+			return
+		}
+		if ctx.Err() != nil || len(got) > len(want) {
+			t.Fatalf("thread names %v, want %v", got, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestWorkerName(t *testing.T) {
+	long := strings.Repeat("a", 70)
+	for body, want := range map[string]string{
+		"Do it\n\n(Request dtui-latency-recheck from Front desk. Answer ...)":              "dtui-latency-recheck",
+		"Quoting (Request old-one from Front desk.)\n\n(Request new-one from Front desk.)": "new-one",
+		"  \n  First line  \nsecond": "boss: First line",
+		long:                         "boss: " + strings.Repeat("a", 53) + "…",
+	} {
+		if got := workerName(store.Message{From: "boss", Body: body}); got != want {
+			t.Errorf("workerName(%q) = %q, want %q", body, got, want)
 		}
 	}
 }
